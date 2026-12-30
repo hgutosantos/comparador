@@ -12,6 +12,7 @@ import re
 import shutil
 import sys
 import unicodedata
+import urllib.request
 from pathlib import Path
 
 import yaml
@@ -24,7 +25,8 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs" / "data" / "products.json"
 CAPT = ROOT / "capturas"
 # nome de exibição para capturas manuais (o botão grava o domínio do site)
-CAPTURE_NAMES = {"ggmax.com.br": "GGMAX", "blackwater.com.br": "Blackwater", "lupax.site": "Lupax", "pluffy.site": "Pluffy"}
+CAPTURE_NAMES = {"ggmax.com.br": "GGMAX", "blackwater.com.br": "Blackwater", "lupax.site": "Lupax", "pluffy.site": "Pluffy", "kliva.shop": "Kliva", "dfg.com.br": "DFG", "g2g.com": "G2G",
+                 "prodseller.com": "Prodseller", "bunaistore.shop": "Bun AI Store", "sirmstore.site": "Sirm Store"}
 TZ = dt.timezone(dt.timedelta(hours=-3))  # horário de Brasília
 
 
@@ -47,13 +49,15 @@ FILLER = re.compile(
     r"\b(entrega|automatica|imediata|rapida|garantia|total|completa|brindes?|bonus|suporte|"
     r"exclusiv[oa]|privad[oa]|individual|compartilhad[oa]|tela|perfil|no seu e ?mail|na sua conta|"
     r"seu proprio e ?mail|sua propria conta|original|oficial|melhor preco( do mercado| da plataforma)?|"
-    r"promocao|promo|estamos on|on|novo|nova|atualizad[oa]|com|de|do|da|e|o|a|para|por|via|\+)\b")
+    r"promocao|promo|estamos on|on|novo|nova|atualizad[oa]|com|de|do|da|e|o|a|para|por|via|\+|"
+    r"subscription|account|private|shared|global|key|plan|the|and|with|monthly|lifetime)\b")
 DUR_RX = [
-    (re.compile(r"(\d+)\s*(dias?|d)\b"), 1),
-    (re.compile(r"(\d+)\s*(mes|meses)\b"), 30),
-    (re.compile(r"(\d+)\s*(anos?)\b"), 360),  # 1 ano = 12 meses
+    (re.compile(r"(\d+)\s*(dias?|d|days?)\b"), 1),
+    (re.compile(r"(\d+)\s*(mes|meses|months?)\b"), 30),
+    (re.compile(r"(\d+)\s*(anos?|years?)\b"), 360),  # 1 ano = 12 meses
 ]
-DUR_WORDS = [("vitalicio", "vitalício"), ("anual", 360), ("semestral", 180), ("trimestral", 90), ("mensal", 30)]
+DUR_WORDS = [("vitalicio", "vitalício"), ("lifetime", "vitalício"), ("anual", 360), ("yearly", 360), ("annual", 360),
+             ("semestral", 180), ("trimestral", 90), ("mensal", 30), ("monthly", 30)]
 
 
 def plain(text):
@@ -129,12 +133,48 @@ def normalize(raw, site, stamp, cats, groups):
         "price": round(raw["price"], 2) if raw.get("price") else None,
         "list_price": round(raw["list_price"], 2) if raw.get("list_price") else None,
         "popularity": popularity(raw),
+        "currency": raw.get("currency", "BRL"),
+        "price_original": raw.get("price_original"),
         "highlights": raw.get("highlights") or [],
         "link": raw["link"],
         "image": raw.get("image") or "",
         "site": site["name"],
         "seen_at": stamp,
     }
+
+
+_RATES = {}
+
+
+def brl_rate(currency, settings):
+    """Cotação para converter em reais (AwesomeAPI, grátis); se falhar, usa a do sites.yaml."""
+    if currency in _RATES:
+        return _RATES[currency]
+    rate = None
+    try:
+        url = f"https://economia.awesomeapi.com.br/json/last/{currency}-BRL"
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=15) as r:
+            rate = float(json.loads(r.read())[f"{currency}BRL"]["bid"])
+    except Exception as e:
+        log(f"  ! cotação {currency} indisponível ({e}); usando a do sites.yaml")
+    rate = rate or float(settings.get("fallback_rates", {}).get(currency, 5.5))
+    _RATES[currency] = rate
+    log(f"  cotação {currency}→BRL: {rate:.4f}")
+    return rate
+
+
+def to_brl(raw, site, settings):
+    cur = site.get("currency", "BRL")
+    if cur == "BRL":
+        return raw
+    rate = brl_rate(cur, settings)
+    for r in raw:
+        r["currency"] = cur
+        r["price_original"] = r.get("price")
+        for k in ("price", "list_price"):
+            if r.get(k):
+                r[k] = r[k] * rate
+    return raw
 
 
 def collect_downloads():
@@ -150,7 +190,7 @@ def collect_downloads():
                     pass
 
 
-def load_captures(stamp_now, cats, groups, max_age_days):
+def load_captures(stamp_now, cats, groups, max_age_days, settings=None):
     """Junta as capturas manuais: vale a mais recente de cada página; antigas demais saem."""
     collect_downloads()
     latest = {}
@@ -172,6 +212,9 @@ def load_captures(stamp_now, cats, groups, max_age_days):
         seen = when.astimezone(TZ).isoformat(timespec="seconds")
         for it in cap["items"]:
             it.update(popularity_signals(it.get("text", "")))
+            cur = cap.get("currency", "BRL")
+            if cur != "BRL":
+                to_brl([it], {"currency": cur}, settings or {})
             p = normalize(it, {"name": site}, seen, cats, groups)
             p["manual"] = True
             products.append(p)
@@ -215,6 +258,7 @@ async def run(only=None):
                     raw = await scrape_site(browser, site, settings, log)
                 if not raw:
                     raise RuntimeError("nenhum produto encontrado — confira product_link_regex com o discover")
+                raw = to_brl(raw, site, settings)
                 items = [normalize(r, site, stamp, cats, groups) for r in raw]
                 kept = [p for p in items if not any(rx.search(f"{p['name']} {p['site_category']}") for rx in excl)]
                 all_products += kept
@@ -234,7 +278,7 @@ async def run(only=None):
                 site_meta.append(meta)
         await browser.close()
 
-    manual, manual_meta = load_captures(now(), cats, groups, settings.get("manual_max_age_days", 7))
+    manual, manual_meta = load_captures(now(), cats, groups, settings.get("manual_max_age_days", 7), settings)
     if manual:
         log(f"→ Capturas manuais: {len(manual)} anúncios de {len(manual_meta)} site(s)")
         all_products += manual

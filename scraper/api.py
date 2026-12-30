@@ -52,9 +52,12 @@ def scrape_api(site, log):
             data = json.loads(r.read().decode("utf-8"))
         found = 0
         for o in walk(data):
-            if site.get("skip_out_of_stock", True) and any(o.get(k) is False for k in STOCK_KEYS):
-                continue
-            name = str(first(o, NAME_KEYS)).strip()
+            if site.get("skip_out_of_stock", True):
+                if any(o.get(k) is False for k in STOCK_KEYS) or o.get("is_listed") is False:
+                    continue
+                if o.get("stock_count") == 0 and not o.get("infinite_stock"):
+                    continue
+            name = str(o.get(site.get("name_field", "")) or first(o, NAME_KEYS)).strip()
             price = to_price(first(o, PRICE_KEYS))
             key = (name, price)
             if key in seen:
@@ -71,7 +74,9 @@ def scrape_api(site, log):
                     link = None
             link = link or site.get("link_fallback") or site["start_urls"][0]
             img = first(o, IMG_KEYS)
-            lp = first(o, ("listPrice", "originalPrice", "compareAtPrice", "precoOriginal", "oldPrice"))
+            lp = first(o, ("listPrice", "listedPrice", "originalPrice", "compareAtPrice", "precoOriginal", "oldPrice"))
+            if img and not re.match(r"^(https?:)?/", str(img)):
+                img = None  # ex.: "custom:123" não é endereço de imagem
             lp = to_price(lp) if lp is not None else None
             cat_field = site.get("category_field")
             out.append({
@@ -81,6 +86,7 @@ def scrape_api(site, log):
                 "list_price": lp if lp and price and lp > price else None,
                 "image": urljoin(api_url, str(img)) if img else "",
                 "site_category": str(o.get(cat_field, "")) if cat_field else "",
+                "sold": int(o.get("sold") or 0),
             })
             found += 1
         log(f"  {site['name']}: {api_url} → {found} produtos")
