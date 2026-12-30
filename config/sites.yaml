@@ -1,6 +1,6 @@
 sites:
   - name: Lupax
-    enabled: false
+    enabled: true
     start_urls: ["https://lupax.site/"]
     product_link_regex: "/package/"
     crawl_regex: "/category/"
@@ -8,7 +8,7 @@ sites:
     detail_fetch: missing
 
   - name: Pluffy
-    enabled: false
+    enabled: true
     start_urls: ["https://pluffy.site/"]
     product_link_regex: "/package/"
     crawl_regex: "/category/"
@@ -51,6 +51,45 @@ sites:
     max_pages: 80
     detail_fetch: never
     verify: true
+
+  - name: G2G
+    enabled: false
+    currency: USD
+    start_urls:
+      - "https://www.g2g.com/trending/ai-tools"
+      - "https://www.g2g.com/trending/video-music"
+      - "https://www.g2g.com/trending/live-stream-social"
+      - "https://www.g2g.com/trending/ebooks"
+      - "https://www.g2g.com/trending/software-app-others"
+    product_link_regex: "/offer/"
+    crawl_regex: "/trending/(ai-tools|video-music|live-stream-social|ebooks|software-app-others)\\?.*page="
+    max_pages: 40
+    image_exclude: "region-flags|/avatar/"
+    detail_fetch: never
+
+  - name: Sirm Store
+    enabled: true
+    start_urls: ["https://sirmstore.site/"]
+    product_link_regex: "/package/"
+    crawl_regex: "/category/"
+    max_pages: 15
+    detail_fetch: missing
+
+  - name: Prodseller
+    enabled: true
+    type: api
+    currency: USD
+    start_urls: ["https://prodseller.com/"]
+    api_urls: ["https://prodseller.com/shop/products"]
+    product_link_template: "https://prodseller.com/product/{id}"
+
+  - name: Bun AI Store
+    enabled: true
+    type: api
+    currency: USD
+    start_urls: ["https://bunaistore.shop/"]
+    api_urls: ["https://bunaistore.shop/api/web/catalog?lang=pt"]
+    name_field: display_name
 
 settings:
   page_timeout_ms: 45000
