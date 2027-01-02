@@ -4,12 +4,23 @@ import json
 import re
 from urllib.parse import urljoin
 
+from .precos import parse_prices  # regras de preço (parcelas, BRL, USD) num lugar só
+
 PRICE_RE = re.compile(r"R\$\s*([\d.]+,\d{2})")
+# preços em dólar: "5.55 USD", "US$ 5.55", "$5.55", "USD 5.55"
+USD_RE = re.compile(r"(?:US\$|USD|\$)\s*([\d,]*\d(?:\.\d{1,2})?)|([\d,]*\d(?:\.\d{1,2})?)\s*USD")
+PRICE_TEST = {"BRL": r"R\$\s*\d|\d\s*BRL\b", "USD": r"(US\$|USD|\$)\s*\d|\d\s*USD"}
 
 # Roda dentro da página: acha cada link de produto, sobe até o "card" e lê imagem/título/preço/categoria.
 CARDS_JS = r"""
-(pattern) => {
+({pattern, priceTest, imgExclude}) => {
   const re = new RegExp(pattern);
+  const hasPrice = new RegExp(priceTest);
+  const badImg = imgExclude ? new RegExp(imgExclude) : null;
+  const goodImg = el => [...el.querySelectorAll('img')].find(i => {
+    const s = i.currentSrc || i.src || i.dataset.src || '';
+    return s && !(badImg && badImg.test(s));
+  });
   const clean = h => h.split('#')[0];
   const isProd = h => re.test(new URL(h, location.href).pathname);
   const countLinks = el => new Set([...el.querySelectorAll('a[href]')]
@@ -27,14 +38,19 @@ CARDS_JS = r"""
     seen.add(href);
     let card = a;
     for (let i = 0; i < 8; i++) {
-      if (card.querySelector('img') && /R\$\s*\d/.test(card.innerText)) break;
+      if (card.querySelector('img') && hasPrice.test(card.innerText)) break;
       const p = card.parentElement;
       if (!p || countLinks(p) > 1) break;
       card = p;
     }
-    const img = card.querySelector('img');
+    const img = goodImg(card);
     const tEl = card.querySelector('h1,h2,h3,h4,h5,h6,[class*="title" i],[class*="name" i]');
-    const title = (tEl && tEl.innerText) || (img && img.alt) || a.getAttribute('title') || a.innerText || '';
+    let title = (tEl && tEl.innerText) || (img && img.alt) || a.getAttribute('title') || a.innerText || '';
+    if (!title.trim() || /^https?:/.test(title.trim())) {
+      // sem título claro: primeira linha do card que pareça um nome
+      title = (card.innerText || '').split('\n').map(x => x.trim())
+        .find(x => x.length > 3 && !/^https?:/.test(x) && !hasPrice.test(x) && !/^(global|from|a partir de|available|offers?|\+\d+|\d[\d,.]*\s*(sold|vendid))/i.test(x)) || '';
+    }
     // categoria = cabeçalho de seção mais próximo ANTES do card (ignorando outros cards)
     let cat = '', el = card;
     while (el && !cat) {
@@ -85,19 +101,14 @@ DETAIL_JS = r"""
 """
 
 
-def parse_prices(text):
-    vals = [float(v.replace(".", "").replace(",", ".")) for v in PRICE_RE.findall(text or "")]
-    return [v for v in vals if v > 0]
-
-
-def parse_price(text):
+def parse_price(text, currency="BRL"):
     # preço com desconto aparece junto do original; o menor costuma ser o atual
-    vals = parse_prices(text)
+    vals = parse_prices(text, currency)
     return min(vals) if vals else None
 
 
 HIGHLIGHT_RE = re.compile(r"destaque|mais procurad|mais vendid|popular|em alta|recomendad|top \d|ofertas? d[oa]", re.I)
-NUM = r"(\d{1,3}(?:\.\d{3})+|\d+)"
+NUM = r"(\d{1,3}(?:[.,]\d{3})+|\d+)"
 
 
 def popularity_signals(text):
@@ -105,9 +116,9 @@ def popularity_signals(text):
     t = text or ""
     def grab(rx):
         m = re.search(rx, t, re.I)
-        return int(m.group(1).replace(".", "")) if m else 0
+        return int(re.sub(r"[.,]", "", m.group(1))) if m else 0
     return {
-        "sold": grab(NUM + r"\s*(?:vendid|vendas)"),
+        "sold": grab(NUM + r"\s*(?:vendid|vendas|sold)"),
         "reviews": grab(NUM + r"\s*avalia"),
         "seller_count": grab(r"\(" + NUM + r"\)"),
     }
@@ -131,6 +142,7 @@ async def scrape_site(browser, site, settings, log):
     timeout = settings.get("page_timeout_ms", 45000)
     delay = settings.get("delay_ms", 800)
     prod_re = site["product_link_regex"]
+    currency = site.get("currency", "BRL")
     crawl_re = re.compile(site.get("crawl_regex") or "^$")
     ctx = await browser.new_context(
         locale="pt-BR",
@@ -153,10 +165,11 @@ async def scrape_site(browser, site, settings, log):
         except Exception:
             pass  # networkidle pode nunca chegar em sites com chat/websocket
         await autoscroll(page, settings.get("scroll_rounds", 10))
-        data = await page.evaluate(CARDS_JS, prod_re)
+        data = await page.evaluate(CARDS_JS, {"pattern": prod_re, "priceTest": PRICE_TEST[currency],
+                                              "imgExclude": site.get("image_exclude", "")})
         for c in data["cards"]:
             cat = c["site_category"] or data["page_title"]
-            vals = parse_prices(c["text"])
+            vals = parse_prices(c["text"], currency)
             c["price"] = min(vals) if vals else None
             c["list_price"] = max(vals) if len(vals) > 1 and max(vals) > min(vals) else None
             c.update(popularity_signals(c["text"]))
@@ -200,7 +213,7 @@ async def scrape_site(browser, site, settings, log):
             price = float(str(price).replace(",", ".")) if price else None
         except ValueError:
             price = None
-        p["price"] = p.get("price") or price or parse_price(d["text"])
+        p["price"] = p.get("price") or price or (min(parse_prices(d["text"], currency) or [0]) or None)
         p["name"] = p.get("name") or ld.get("name") or d["heading"] or d["og_title"]
         og = d.get("og_image") or ""
         # og:image de muitas lojas é só o logo; prefira a maior imagem do conteúdo

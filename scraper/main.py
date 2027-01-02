@@ -20,6 +20,7 @@ from playwright.async_api import async_playwright
 
 from .api import scrape_api
 from .extract import popularity_signals, scrape_site
+from .precos import best_price, detect_currency
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "docs" / "data" / "products.json"
@@ -67,11 +68,13 @@ def plain(text):
 
 
 def duration(name):
+    """Duração do plano em dias. Com várias ("12 Meses | Garantia 30 dias"), vale a maior."""
     t = plain(name)
-    for rx, mult in DUR_RX:
-        m = rx.search(t)
-        if m:
-            return int(m.group(1)) * mult
+    t = re.sub(r"garantia\s+(de\s+)?\d+\s*\w+", " ", t)   # garantia não é duração do plano
+    found = [int(m.group(1)) * mult for rx, mult in DUR_RX for m in rx.finditer(t)]
+    found += [int(m.group(1)) * 30 for m in re.finditer(r"\b(\d{1,2})\s*m\b", t) if 0 < int(m.group(1)) <= 36]
+    if found:
+        return max(found)
     for word, val in DUR_WORDS:
         if word in t:
             return val
@@ -109,6 +112,30 @@ def popularity(raw):
     return round(score, 1)
 
 
+# Tipo do produto dentro de um grupo, para não comparar "Claude" (assinatura) com
+# "Claude - pack de 50.000 prompts" ou "API Claude créditos". Vazio = assinatura/conta.
+KINDS = [
+    ("conteúdo", re.compile(r"prompts?|\bpacks?\b|curso|e-?books?|m[eé]todo|mentoria|\bguia\b|aulas?\b|templates?", re.I)),
+    ("engajamento", re.compile(r"curtidas|likes|views|visualiza|seguidores|inscritos|coment[aá]rios", re.I)),
+    ("créditos/API", re.compile(r"\bapi\b|cr[eé]ditos?|credits?|tokens?|\bcdk\b|recarga|\bkeys? de api", re.I)),
+    ("ferramenta", re.compile(r"script|\bbots?\b|extens[aã]o|plugin|automa[cç]", re.I)),
+]
+
+
+def product_kind(name):
+    return next((k for k, rx in KINDS if rx.search(name or "")), "")
+
+
+QTY_RE = re.compile(r"(?:\b|x)(\d{1,4})\s*(?:x\b|c[oó]digos?\b|contas\b|keys\b|chaves\b|unidades\b|cdks?\b|licen[cç]as\b)", re.I)
+
+
+def quantity(name):
+    """Quantidade vendida no anúncio ("200 códigos", "10x contas", "50 contas"). 1 se não disser."""
+    m = QTY_RE.search(name or "")
+    n = int(m.group(1)) if m else 1
+    return n if 1 < n <= 5000 else 1
+
+
 def normalize(raw, site, stamp, cats, groups):
     hay = f"{raw['name']} {raw.get('site_category', '')}"
     category = next((n for n, rx in cats if rx.search(hay)), "Outros")
@@ -116,8 +143,9 @@ def normalize(raw, site, stamp, cats, groups):
     dur = duration(raw["name"])
     dlabel = duration_label(dur)
     if group:
-        match_key = f"{group}|{dur}" if dur is not None else group
-        match_label = f"{group} ({dlabel})" if dlabel else group
+        kind, qty = product_kind(raw["name"]), quantity(raw["name"])
+        match_key = "|".join(x for x in (group, str(dur) if dur is not None else "", kind, f"x{qty}" if qty > 1 else "") if x)
+        match_label = group + (f" · {kind}" if kind else "") + (f" · {qty} unidades" if qty > 1 else "") + (f" ({dlabel})" if dlabel else "")
     else:
         match_key = auto_key(raw["name"]) + (f"|{dur}" if dur is not None else "")
         match_label = raw["name"]
@@ -212,7 +240,12 @@ def load_captures(stamp_now, cats, groups, max_age_days, settings=None):
         seen = when.astimezone(TZ).isoformat(timespec="seconds")
         for it in cap["items"]:
             it.update(popularity_signals(it.get("text", "")))
-            cur = cap.get("currency", "BRL")
+            cur = cap.get("currency") or detect_currency(it.get("text", ""))
+            # relê o preço do texto do card com as regras atuais (corrige capturas antigas,
+            # ex.: "R$ 20,00 ou em até 3x de R$ 7,42" que tinha virado 7,42)
+            p0, lp0 = best_price(it.get("text", ""), cur)
+            if p0:
+                it["price"], it["list_price"] = p0, lp0
             if cur != "BRL":
                 to_brl([it], {"currency": cur}, settings or {})
             p = normalize(it, {"name": site}, seen, cats, groups)
@@ -223,6 +256,23 @@ def load_captures(stamp_now, cats, groups, max_age_days, settings=None):
     for p in products:
         meta[p["site"]]["count"] += 1
     return products, list(meta.values())
+
+
+def merge_site_meta(site_meta, manual_meta):
+    """Junta o status da coleta automática com o das capturas manuais, sem repetir o site.
+    Se a coleta automática falhou mas há captura, o site aparece como "manual"."""
+    out = list(site_meta)
+    by_name = {m["name"]: i for i, m in enumerate(out)}
+    for m in manual_meta:
+        i = by_name.get(m["name"])
+        if i is None:
+            out.append(m)
+        elif out[i].get("status") != "ok":
+            m = dict(m, auto_error=out[i].get("error", ""))
+            out[i] = m
+        else:
+            out[i] = dict(out[i], manual_last=m["last_ok"])
+    return out
 
 
 async def run(only=None):
@@ -282,11 +332,12 @@ async def run(only=None):
     if manual:
         log(f"→ Capturas manuais: {len(manual)} anúncios de {len(manual_meta)} site(s)")
         all_products += manual
-        known = {m["name"] for m in site_meta}
-        site_meta += [m for m in manual_meta if m["name"] not in known]
+        site_meta = merge_site_meta(site_meta, manual_meta)
 
     # sem duplicados (link + nome: lojas sem página por produto usam o mesmo link)
     uniq = {p["link"] + "|" + p["name"]: p for p in all_products}
+    for s in site_meta:  # contagem final, depois de juntar coleta automática e capturas
+        s["count"] = sum(1 for p in uniq.values() if p["site"] == s["name"])
     data = {"generated_at": stamp, "sites": site_meta, "products": sorted(uniq.values(), key=lambda p: (p["category"], p["name"].lower()))}
     OUT.parent.mkdir(parents=True, exist_ok=True)
     OUT.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
